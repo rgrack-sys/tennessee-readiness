@@ -8,7 +8,9 @@
   },
   "assets": {
     "directory": "tnr-v4",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    // Send /calendar through the Worker so it can write the class schedule into the page
+    "run_worker_first": ["/calendar"]
   },
   "compatibility_flags": [
     "nodejs_compat"

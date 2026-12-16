@@ -104,7 +104,7 @@
     <div class="calendar-header">
       <div>
         <div class="section-label" style="color:var(--clay);">Training &amp; Seminars</div>
-        <h2 class="section-title">Class Schedule</h2>
+        <h1 class="section-title">Class Schedule</h1>
       </div>
     </div>
 
@@ -249,8 +249,14 @@ async function init() {
   currentYear  = now.getFullYear();
   currentMonth = now.getMonth();
 
-  const res = await fetch('/api/classes');
-  classes = await res.json();
+  // The server writes the schedule into the page (window.__TNR_CLASSES__);
+  // fall back to asking for it if that is missing.
+  if (Array.isArray(window.__TNR_CLASSES__)) {
+    classes = window.__TNR_CLASSES__;
+  } else {
+    const res = await fetch('/api/classes');
+    classes = await res.json();
+  }
 
   renderCalendar();
   renderUpcoming();

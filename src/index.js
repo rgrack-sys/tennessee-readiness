@@ -7,6 +7,9 @@ export default {
     if (url.pathname.startsWith('/photos/')) {
       return servePhoto(request, env, url);
     }
+    if (url.pathname === '/calendar' && request.method === 'GET') {
+      return serveCalendar(request, env);
+    }
     return env.ASSETS.fetch(request);
   }
 };
@@ -226,4 +229,173 @@ async function savePhotos(env, data) {
 function getExtension(filename) {
   const m = filename.match(/\.[^.]+$/);
   return m ? m[0].toLowerCase() : '.jpg';
+}
+
+// ── CALENDAR PAGE ──
+// The class schedule lives in KV and used to reach the page only through a
+// script call to /api/classes, so search engines, AI crawlers and assistants
+// saw an empty schedule. This writes the upcoming classes into the page's HTML
+// (visible list + schema.org Event data) before it is sent. The page's own
+// script still runs afterwards and draws the interactive calendar as before.
+
+const STORE_TZ = 'America/New_York';
+const SITE = 'https://tnreadiness.com';
+
+// Categories that are not public classes: shown on the calendar as before,
+// but left out of the Event data handed to search engines.
+const NON_PUBLIC_CATS = new Set(['private', 'joke']);
+
+const CAT_NAMES = {
+  camping: 'Camping', preparedness: 'Preparedness', hiking: 'Hiking',
+  'first-aid': 'First Aid', 'self-defense': 'Self Defense', homeschool: 'Home School',
+  'arts-crafts': 'Arts & Crafts', nutrition: 'Nutrition', cooking: 'Food',
+  'bible-study': 'Bible Study', private: 'Private Function', joke: 'Joke',
+  'book-signing': 'Book Signing'
+};
+
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+  'August', 'September', 'October', 'November', 'December'];
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ));
+}
+
+// JSON that is safe to place inside a <script> element.
+function scriptJson(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/[\u2028\u2029]/g, '');
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^\d{2}:\d{2}$/;
+
+// Today's date at the store, as YYYY-MM-DD.
+function storeToday() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: STORE_TZ, year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(new Date());
+}
+
+// UTC offset at the store on a given date, e.g. "-05:00" (handles daylight time).
+function storeOffset(date) {
+  const noonUtc = new Date(`${date}T12:00:00Z`);
+  const part = new Intl.DateTimeFormat('en-US', { timeZone: STORE_TZ, timeZoneName: 'longOffset' })
+    .formatToParts(noonUtc).find(p => p.type === 'timeZoneName');
+  const m = part && part.value.match(/GMT([+-]\d{2}:\d{2})/);
+  return m ? m[1] : '-05:00';
+}
+
+function formatClock(t) {
+  const [h, m] = t.split(':').map(Number);
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`;
+}
+
+function timeText(ev) {
+  if (!TIME_RE.test(ev.start || '')) return 'Time TBD';
+  return formatClock(ev.start) + (TIME_RE.test(ev.end || '') ? ' – ' + formatClock(ev.end) : '');
+}
+
+function upcomingClasses(classes) {
+  const today = storeToday();
+  return classes
+    .filter(c => c && typeof c === 'object' && DATE_RE.test(c.date || '') && c.title && c.date >= today)
+    .sort((a, b) => a.date.localeCompare(b.date) || String(a.start || '').localeCompare(String(b.start || '')));
+}
+
+function upcomingHtml(upcoming) {
+  if (upcoming.length === 0) {
+    return '<p style="color:var(--stone);font-size:0.9rem;">No upcoming classes scheduled. Check back soon.</p>';
+  }
+  return upcoming.map(ev => {
+    const [y, mo, d] = ev.date.split('-').map(Number);
+    const weekday = DAY_NAMES[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()];
+    const longDate = `${weekday}, ${MONTH_NAMES[mo - 1]} ${d}, ${y}`;
+    const cat = String(ev.cat || '');
+    const meta = [timeText(ev), ev.instructor, ev.capacity ? `${ev.capacity} participants max` : '']
+      .filter(Boolean).map(escapeHtml).join(' · ');
+    return `
+      <div class="upcoming-card">
+        <div class="upcoming-date"><div class="day">${d}</div><div class="month">${MONTH_NAMES[mo - 1].slice(0, 3).toUpperCase()}</div></div>
+        <div class="upcoming-info">
+          <h3>${escapeHtml(ev.title)}</h3>
+          <p><time datetime="${ev.date}">${longDate}</time> · ${meta}</p>
+          ${ev.desc ? `<p>${escapeHtml(ev.desc)}</p>` : ''}
+        </div>
+        <span class="upcoming-tag tag-${escapeHtml(cat)}">${escapeHtml(CAT_NAMES[cat] || cat)}</span>
+      </div>`;
+  }).join('');
+}
+
+function eventsJsonLd(upcoming) {
+  const events = upcoming.filter(ev => !NON_PUBLIC_CATS.has(ev.cat)).map(ev => {
+    const offset = storeOffset(ev.date);
+    const hasStart = TIME_RE.test(ev.start || '');
+    const item = {
+      '@type': 'Event',
+      name: String(ev.title),
+      startDate: hasStart ? `${ev.date}T${ev.start}:00${offset}` : ev.date,
+      eventStatus: 'https://schema.org/EventScheduled',
+      eventAttendanceMode: 'https://schema.org/OfflineEventAttendanceMode',
+      url: `${SITE}/calendar`,
+      image: `${SITE}/images/logo.jpg`,
+      location: {
+        '@type': 'Place',
+        name: 'Tennessee Readiness — The Back Room',
+        address: {
+          '@type': 'PostalAddress',
+          streetAddress: '5036 Hooper Hwy',
+          addressLocality: 'Cosby',
+          addressRegion: 'TN',
+          postalCode: '37722',
+          addressCountry: 'US'
+        }
+      },
+      organizer: { '@type': 'LocalBusiness', name: 'Tennessee Readiness', url: SITE, telephone: '+14232814133' }
+    };
+    if (hasStart && TIME_RE.test(ev.end || '')) item.endDate = `${ev.date}T${ev.end}:00${offset}`;
+    if (ev.desc) item.description = String(ev.desc);
+    if (ev.instructor) item.performer = { '@type': 'Person', name: String(ev.instructor) };
+    const capacity = parseInt(ev.capacity, 10);
+    if (capacity > 0) item.maximumAttendeeCapacity = capacity;
+    return item;
+  });
+  if (events.length === 0) return '';
+  return `<script type="application/ld+json">${scriptJson({ '@context': 'https://schema.org', '@graph': events })}</script>`;
+}
+
+async function serveCalendar(request, env) {
+  // Ask for the page without the browser's cache headers so we always get the
+  // full HTML to write the schedule into.
+  const page = await env.ASSETS.fetch(new Request(request.url, { method: 'GET' }));
+  const type = page.headers.get('Content-Type') || '';
+  if (page.status !== 200 || !type.includes('text/html')) return page;
+
+  let classes = [];
+  try {
+    const parsed = JSON.parse((await env.TNR_CLASSES.get('classes')) || '[]');
+    if (Array.isArray(parsed)) classes = parsed;
+  } catch {
+    return page; // schedule unreadable: send the page as-is, its script will retry
+  }
+
+  const upcoming = upcomingClasses(classes);
+  const rewritten = new HTMLRewriter()
+    .on('head', {
+      element(el) {
+        el.append(eventsJsonLd(upcoming), { html: true });
+        el.append(`<script>window.__TNR_CLASSES__=${scriptJson(classes)};</script>`, { html: true });
+      }
+    })
+    .on('#upcomingList', {
+      element(el) { el.setInnerContent(upcomingHtml(upcoming), { html: true }); }
+    })
+    .transform(page);
+
+  const headers = new Headers(rewritten.headers);
+  headers.delete('ETag');
+  headers.delete('Content-Length');
+  headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
+  return new Response(rewritten.body, { status: 200, headers });
 }
